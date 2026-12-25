@@ -211,9 +211,11 @@ fun SettingsScreen(onSaveSuccess: () -> Unit) {
                                 isTesting = true
                                 coroutineScope.launch {
                                     try {
-                                        val previewPrefs = context.getSharedPreferences("meditation_prefs", android.content.Context.MODE_PRIVATE)
-                                        previewPrefs.edit().putInt(MeditationManager.KEY_BELL_VOLUME, bellVolume).apply()
-                                        MeditationManager.playBellAudioSuspending(context, 1)
+                                        MeditationManager.playBellAudioSuspending(
+                                            context = context,
+                                            times = 1,
+                                            volumePercentOverride = bellVolume
+                                        )
                                     } finally {
                                         isTesting = false
                                     }

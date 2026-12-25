@@ -32,6 +32,24 @@ object MeditationManager {
     const val ACTION_WARMUP_END = "com.lawrence.justsitting.ACTION_WARMUP_END"
     const val ACTION_INTERVAL_BELL = "com.lawrence.justsitting.ACTION_INTERVAL_BELL"
     const val ACTION_SESSION_END = "com.lawrence.justsitting.ACTION_SESSION_END"
+    const val ACTION_FINAL_BELL_2 = "com.lawrence.justsitting.ACTION_FINAL_BELL_2"
+    const val ACTION_FINAL_BELL_3 = "com.lawrence.justsitting.ACTION_FINAL_BELL_3"
+    const val ACTION_RESTORE_VOLUME = "com.lawrence.justsitting.ACTION_RESTORE_VOLUME"
+
+    const val EXTRA_BELL_SEQUENCE_ID = "bell_sequence_id"
+
+    private const val REQUEST_CODE_WARMUP_END = 1
+    private const val REQUEST_CODE_INTERVAL_BELL = 2
+    private const val REQUEST_CODE_SESSION_END = 3
+    private const val REQUEST_CODE_FINAL_BELL_2 = 4
+    private const val REQUEST_CODE_FINAL_BELL_3 = 5
+    private const val REQUEST_CODE_RESTORE_VOLUME = 6
+
+    // Android AlarmManagerService impune MIN_FUTURITY = 5000 ms (orice alarmă < 5s este mutată la +5s).
+    // Folosim 5200 ms (> 5s cu marjă de siguranță) ca pauzele Gong 1→2 și Gong 2→3 să fie perfect egale.
+    private const val FINAL_BELL_GAP_MS = 5200L
+    private const val DEFAULT_BELL_DURATION_MS = 8000L
+    private const val VOLUME_RESTORE_BUFFER_MS = 1500L
 
     const val KEY_SESSION_STATE = "session_state" // "IDLE", "WARMUP", "MEDITATING", "PAUSED", "FINISHED"
     const val KEY_WARMUP_END_TIME = "warmup_end_time"
@@ -48,6 +66,8 @@ object MeditationManager {
     const val KEY_SESSION_RECORDED = "session_recorded"
     const val KEY_BELL_VOLUME = "bell_volume"
     const val KEY_SAVED_ALARM_VOLUME = "saved_system_alarm_volume"
+    const val KEY_BELL_SEQUENCE_ID = "bell_sequence_id"
+    const val KEY_BELL_SEQUENCE_END_TIME = "bell_sequence_end_time"
 
     fun startSession(context: Context, state: MeditationState? = null) {
         // Oprim orice sunet activ și garantăm restaurarea volumului
@@ -160,7 +180,7 @@ object MeditationManager {
             .putBoolean(KEY_WAS_IN_WARMUP, wasInWarmup)
             .apply()
 
-        cancelAllAlarms(context)
+        cancelSessionAlarms(context)
 
         state?.let {
             it.setPausedInternal(true)
@@ -335,8 +355,9 @@ object MeditationManager {
                     state.currentWarmupSeconds = 0
                     state.secondsLeft = maxOf(0, ((sessionEnd - now + 999) / 1000).toInt())
                     if (!prefs.getBoolean(KEY_WARMUP_BELL_PLAYED, false)) {
+                        val appContext = context.applicationContext
                         CoroutineScope(Dispatchers.Default).launch {
-                            handleWarmupEnd(context)
+                            handleWarmupEnd(appContext)
                         }
                     } else {
                         prefs.edit().putString(KEY_SESSION_STATE, "MEDITATING").apply()
@@ -391,8 +412,9 @@ object MeditationManager {
                 state.isWarmupActive = false
 
                 if (!prefs.getBoolean(KEY_WARMUP_BELL_PLAYED, false)) {
+                    val appContext = context.applicationContext
                     CoroutineScope(Dispatchers.Default).launch {
-                        handleWarmupEnd(context)
+                        handleWarmupEnd(appContext)
                     }
                 } else {
                     prefs.edit().putString(KEY_SESSION_STATE, "MEDITATING").apply()
@@ -441,8 +463,9 @@ object MeditationManager {
                 state.setRunningInternal(false)
                 state.setFinishedInternal(true)
                 if (!prefs.getBoolean(KEY_SESSION_RECORDED, false)) {
+                    val appContext = context.applicationContext
                     CoroutineScope(Dispatchers.Default).launch {
-                        handleSessionEnd(context)
+                        handleSessionEnd(appContext)
                     }
                 }
                 return 1000L
@@ -452,11 +475,12 @@ object MeditationManager {
     }
 
     suspend fun handleWarmupEnd(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val sessionState = prefs.getString(KEY_SESSION_STATE, "IDLE") ?: "IDLE"
-        val wasInWarmup = prefs.getBoolean(KEY_WAS_IN_WARMUP, false)
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         synchronized(this) {
+            val sessionState = prefs.getString(KEY_SESSION_STATE, "IDLE") ?: "IDLE"
+            val wasInWarmup = prefs.getBoolean(KEY_WAS_IN_WARMUP, false)
             val warmupBellPlayed = prefs.getBoolean(KEY_WARMUP_BELL_PLAYED, false)
             if (warmupBellPlayed) return
             if (sessionState != "WARMUP" && !wasInWarmup && sessionState != "MEDITATING") return
@@ -475,14 +499,16 @@ object MeditationManager {
         val sessionStart = prefs.getLong(KEY_SESSION_START_TIME, prefs.getLong(KEY_WARMUP_END_TIME, System.currentTimeMillis()))
 
         // 3. Programăm primul gong intermediar dacă este activat
-        scheduleNextIntervalBell(context, prefs, sessionStart, sessionEnd)
+        scheduleNextIntervalBell(appContext, prefs, sessionStart, sessionEnd)
 
-        // 4. Sună gongul de începere a meditației în mod asincron (fără a bloca receiver-ul sau UI-ul)
-        playBellAudio(context, 1)
+        // 4. Pornim imediat gongul (mp.start() înainte de pendingResult.finish())
+        // și programăm restaurarea volumului prin AlarmManager dacă a fost ridicat temporar.
+        triggerSingleBell(appContext)
     }
 
     suspend fun handleIntervalBell(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_SESSION_STATE, "IDLE") != "MEDITATING") return
 
         val now = System.currentTimeMillis()
@@ -499,33 +525,67 @@ object MeditationManager {
         // Sunăm gongul intermediar dacă nu a fost deja sunat de UI pe ecran
         if (currentIndex > lastIndex && now < sessionEnd - 5000L) {
             prefs.edit().putInt(KEY_LAST_INTERVAL_INDEX, currentIndex).apply()
-            playBellAudio(context, 1)
+            triggerSingleBell(appContext)
         }
 
         // Programăm următorul interval ancorat întotdeauna de sessionStart (fără drift cumulativ!)
         val nextIndex = maxOf(currentIndex + 1, lastIndex + 1)
         val nextTrigger = sessionStart + (nextIndex * intervalMs)
         if (nextTrigger < sessionEnd - 5000L) {
-            scheduleAlarm(context, ACTION_INTERVAL_BELL, 2, nextTrigger)
+            scheduleAlarm(appContext, ACTION_INTERVAL_BELL, REQUEST_CODE_INTERVAL_BELL, nextTrigger)
         }
     }
 
     suspend fun handleSessionEnd(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val sessionState = prefs.getString(KEY_SESSION_STATE, "IDLE") ?: "IDLE"
-        if (sessionState != "MEDITATING" && sessionState != "WARMUP" && sessionState != "FINISHED") return
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         synchronized(this) {
+            val sessionState = prefs.getString(KEY_SESSION_STATE, "IDLE") ?: "IDLE"
+            if (sessionState != "MEDITATING" && sessionState != "WARMUP" && sessionState != "FINISHED") return
             if (prefs.getBoolean(KEY_SESSION_RECORDED, false)) return
             // Marcăm imediat sesiunea ca înregistrată pentru a evita apeluri multiple
             prefs.edit().putBoolean(KEY_SESSION_RECORDED, true).commit()
         }
 
         // 1. Înregistrăm sesiunea în istoric și salvăm restul stării (stare FINISHED, alarme anulate, DND restaurat)
-        finalizeFinishedSession(context, prefs)
+        finalizeFinishedSession(appContext, prefs)
 
-        // 2. Sună cele 3 gonguri finale în fundal (cu wakelock garantat, fără a bloca receiver-ul sau UI-ul)
-        playBellAudio(context, 3)
+        // 2. Pornim gongul 1 imediat și programăm gongurile 2, 3 (și restaurarea volumului dacă e necesară)
+        // prin AlarmManager, ca să nu fie înghețate de Android App Freezer / Samsung Freecess după pendingResult.finish().
+        startFinalBellSequence(appContext)
+    }
+
+    fun handleFinalBellStep(context: Context, sequenceId: Long) {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        synchronized(this) {
+            val activeSequenceId = prefs.getLong(KEY_BELL_SEQUENCE_ID, 0L)
+            if (sequenceId == 0L || activeSequenceId != sequenceId) {
+                return
+            }
+            val (_, fineVolume) = prepareVolumeAndGetFineVolume(appContext, prefs)
+            val trackDurationMs = startSingleBellPlayer(appContext, fineVolume, releaseWakeLockOnComplete = false)
+            acquireOrRefreshWakeLock(appContext, trackDurationMs + 2000L)
+        }
+    }
+
+    fun handleRestoreVolume(context: Context, sequenceId: Long) {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        synchronized(this) {
+            val activeSequenceId = prefs.getLong(KEY_BELL_SEQUENCE_ID, 0L)
+            if (activeSequenceId != 0L && sequenceId != 0L && activeSequenceId != sequenceId) {
+                return
+            }
+            prefs.edit()
+                .remove(KEY_BELL_SEQUENCE_END_TIME)
+                .remove(KEY_BELL_SEQUENCE_ID)
+                .commit()
+            releaseAllPlayers()
+            releaseWakeLock()
+            restoreSavedSystemAlarmVolume(appContext, force = true)
+        }
     }
 
     fun scheduleNextIntervalBell(context: Context, prefs: SharedPreferences, sessionStartTime: Long, sessionEndTime: Long) {
@@ -544,11 +604,20 @@ object MeditationManager {
         }
     }
 
-    fun scheduleAlarm(context: Context, action: String, requestCode: Int, triggerAtMillis: Long) {
+    fun scheduleAlarm(
+        context: Context,
+        action: String,
+        requestCode: Int,
+        triggerAtMillis: Long,
+        sequenceId: Long = 0L
+    ) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
         val intent = Intent(context, MeditationAlarmReceiver::class.java).apply {
             this.action = action
+            if (sequenceId != 0L) {
+                putExtra(EXTRA_BELL_SEQUENCE_ID, sequenceId)
+            }
         }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
@@ -591,13 +660,13 @@ object MeditationManager {
         }
     }
 
-    fun cancelAllAlarms(context: Context) {
+    private fun canUseExactAlarmClock(context: Context): Boolean {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val actions = listOf(
-            ACTION_WARMUP_END to 1,
-            ACTION_INTERVAL_BELL to 2,
-            ACTION_SESSION_END to 3
-        )
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+    }
+
+    private fun cancelAlarmList(context: Context, actions: List<Pair<String, Int>>) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         for ((action, code) in actions) {
             try {
                 val intent = Intent(context, MeditationAlarmReceiver::class.java).apply {
@@ -607,13 +676,43 @@ object MeditationManager {
                     context,
                     code,
                     intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
                 )
-                alarmManager.cancel(pendingIntent)
+                if (pendingIntent != null) {
+                    alarmManager.cancel(pendingIntent)
+                    pendingIntent.cancel()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
+    }
+
+    fun cancelSessionAlarms(context: Context) {
+        cancelAlarmList(
+            context,
+            listOf(
+                ACTION_WARMUP_END to REQUEST_CODE_WARMUP_END,
+                ACTION_INTERVAL_BELL to REQUEST_CODE_INTERVAL_BELL,
+                ACTION_SESSION_END to REQUEST_CODE_SESSION_END
+            )
+        )
+    }
+
+    fun cancelBellSequenceAlarms(context: Context) {
+        cancelAlarmList(
+            context,
+            listOf(
+                ACTION_FINAL_BELL_2 to REQUEST_CODE_FINAL_BELL_2,
+                ACTION_FINAL_BELL_3 to REQUEST_CODE_FINAL_BELL_3,
+                ACTION_RESTORE_VOLUME to REQUEST_CODE_RESTORE_VOLUME
+            )
+        )
+    }
+
+    fun cancelAllAlarms(context: Context) {
+        cancelSessionAlarms(context)
+        cancelBellSequenceAlarms(context)
     }
 
     fun finalizeFinishedSession(context: Context, prefs: SharedPreferences) {
@@ -679,47 +778,271 @@ object MeditationManager {
         }
     }
 
-    fun isAudioActive(): Boolean = activeAudioJob?.isActive == true
+    fun isAudioActive(context: Context? = null): Boolean {
+        if (activeAudioJob?.isActive == true) return true
+        if (synchronized(activeMediaPlayers) { activeMediaPlayers.isNotEmpty() }) return true
+        if (context != null) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (System.currentTimeMillis() < prefs.getLong(KEY_BELL_SEQUENCE_END_TIME, 0L)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun acquireOrRefreshWakeLock(context: Context, timeoutMs: Long) {
+        try {
+            val wl = activeWakeLock ?: run {
+                val powerManager = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "JustSitting::BellSuspendingWakeLock"
+                ).apply {
+                    setReferenceCounted(false)
+                }.also {
+                    activeWakeLock = it
+                }
+            }
+            wl.acquire(timeoutMs)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            activeWakeLock?.let {
+                if (it.isHeld) {
+                    it.release()
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private fun releasePlayer(mp: MediaPlayer) {
+        val removed = synchronized(activeMediaPlayers) {
+            activeMediaPlayers.remove(mp)
+        }
+        if (removed) {
+            try {
+                if (mp.isPlaying) mp.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun releaseAllPlayers() {
+        val playersToRelease = synchronized(activeMediaPlayers) {
+            val copy = activeMediaPlayers.toList()
+            activeMediaPlayers.clear()
+            copy
+        }
+        for (mp in playersToRelease) {
+            try {
+                if (mp.isPlaying) mp.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun hasSavedSystemAlarmVolume(prefs: SharedPreferences): Boolean {
+        return originalSystemAlarmVolume != null || prefs.contains(KEY_SAVED_ALARM_VOLUME)
+    }
+
+    private fun prepareVolumeAndGetFineVolume(
+        context: Context,
+        prefs: SharedPreferences,
+        volumePercentOverride: Int? = null
+    ): Pair<Boolean, Float> {
+        val bellVolumePercent = (volumePercentOverride ?: prefs.getInt(KEY_BELL_VOLUME, 80)).coerceIn(1, 100)
+        val desiredFraction = bellVolumePercent / 100f
+
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxAlarmVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        val currentAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+        val currentFraction = currentAlarmVolume.toFloat() / maxAlarmVolume.coerceAtLeast(1)
+
+        if (currentFraction >= desiredFraction && currentAlarmVolume > 0) {
+            // Volumul alarmei telefonului este deja suficient (ex: 100%, iar gongul e setat la 50%).
+            // NU atingem volumul de sistem al telefonului! Calibrăm doar volumul intern MediaPlayer.
+            val fineVolume = (desiredFraction / currentFraction).coerceIn(0.01f, 1.0f)
+            return Pair(false, fineVolume)
+        }
+
+        // Volumul alarmei telefonului este mai mic decât volumul dorit pentru gong (sau este pe 0/mute).
+        // Doar în acest caz ridicăm temporar stream-ul de alarmă pentru a garanta audibilitatea gongului.
+        val targetAlarmVolume = (maxAlarmVolume * desiredFraction).roundToInt().coerceIn(1, maxAlarmVolume)
+
+        // Salvăm volumul original DOAR dacă nu a fost deja salvat anterior
+        if (originalSystemAlarmVolume == null) {
+            val savedFromPrefs = if (prefs.contains(KEY_SAVED_ALARM_VOLUME)) {
+                prefs.getInt(KEY_SAVED_ALARM_VOLUME, currentAlarmVolume)
+            } else null
+            val originalToSave = savedFromPrefs ?: currentAlarmVolume
+            originalSystemAlarmVolume = originalToSave
+            prefs.edit().putInt(KEY_SAVED_ALARM_VOLUME, originalToSave).commit()
+        }
+
+        var changedSystemVolume = false
+        try {
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetAlarmVolume, 0)
+            changedSystemVolume = true
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        val activeStream = audioManager.getStreamVolume(AudioManager.STREAM_ALARM).coerceAtLeast(1)
+        val activeFraction = activeStream.toFloat() / maxAlarmVolume.coerceAtLeast(1)
+        val fineVolume = (desiredFraction / activeFraction).coerceIn(0.01f, 1.0f)
+        return Pair(changedSystemVolume, fineVolume)
+    }
+
+    private fun startSingleBellPlayer(
+        context: Context,
+        fineVolume: Float,
+        releaseWakeLockOnComplete: Boolean,
+        completionSignal: CompletableDeferred<Unit>? = null
+    ): Long {
+        var trackDurationMs = DEFAULT_BELL_DURATION_MS
+        try {
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+
+            val mp = MediaPlayer.create(context.applicationContext, R.raw.bell, audioAttributes, 0)
+            if (mp != null) {
+                synchronized(activeMediaPlayers) {
+                    activeMediaPlayers.add(mp)
+                }
+                val dur = mp.duration
+                if (dur > 0) {
+                    trackDurationMs = dur.toLong()
+                }
+                mp.setVolume(fineVolume, fineVolume)
+                mp.setOnCompletionListener { player ->
+                    releasePlayer(player)
+                    if (releaseWakeLockOnComplete && !isAudioActive(context)) {
+                        releaseWakeLock()
+                    }
+                    completionSignal?.complete(Unit)
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    releasePlayer(player)
+                    if (releaseWakeLockOnComplete && !isAudioActive(context)) {
+                        releaseWakeLock()
+                    }
+                    completionSignal?.complete(Unit)
+                    true
+                }
+                mp.start()
+            } else {
+                completionSignal?.complete(Unit)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            completionSignal?.complete(Unit)
+        }
+        return trackDurationMs
+    }
+
+    fun triggerSingleBell(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        synchronized(this) {
+            val now = System.currentTimeMillis()
+            val sequenceId = if (now == 0L) 1L else now
+            cancelBellSequenceAlarms(appContext)
+            acquireOrRefreshWakeLock(appContext, 15_000L)
+
+            val (_, fineVolume) = prepareVolumeAndGetFineVolume(appContext, prefs)
+            val trackDurationMs = startSingleBellPlayer(appContext, fineVolume, releaseWakeLockOnComplete = true)
+            val endTime = now + trackDurationMs + VOLUME_RESTORE_BUFFER_MS
+
+            prefs.edit()
+                .putLong(KEY_BELL_SEQUENCE_ID, sequenceId)
+                .putLong(KEY_BELL_SEQUENCE_END_TIME, endTime)
+                .commit()
+
+            if (hasSavedSystemAlarmVolume(prefs)) {
+                scheduleAlarm(appContext, ACTION_RESTORE_VOLUME, REQUEST_CODE_RESTORE_VOLUME, endTime, sequenceId)
+            }
+        }
+    }
+
+    fun startFinalBellSequence(context: Context) {
+        val appContext = context.applicationContext
+        if (!canUseExactAlarmClock(appContext)) {
+            // Fallback rar (API 31-32 fără permisiune de alarme exacte)
+            playBellAudio(appContext, 3)
+            return
+        }
+
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        synchronized(this) {
+            val now = System.currentTimeMillis()
+            val sequenceId = if (now == 0L) 1L else now
+            cancelBellSequenceAlarms(appContext)
+
+            val estimatedEndTime = now + (2 * FINAL_BELL_GAP_MS) + DEFAULT_BELL_DURATION_MS + VOLUME_RESTORE_BUFFER_MS
+            prefs.edit()
+                .putLong(KEY_BELL_SEQUENCE_ID, sequenceId)
+                .putLong(KEY_BELL_SEQUENCE_END_TIME, estimatedEndTime)
+                .commit()
+
+            acquireOrRefreshWakeLock(appContext, 20_000L)
+            val (_, fineVolume) = prepareVolumeAndGetFineVolume(appContext, prefs)
+            val trackDurationMs = startSingleBellPlayer(appContext, fineVolume, releaseWakeLockOnComplete = false)
+            val bellStartTime = System.currentTimeMillis()
+            val sequenceEndTime = bellStartTime + (2 * FINAL_BELL_GAP_MS) + trackDurationMs + VOLUME_RESTORE_BUFFER_MS
+
+            if (sequenceEndTime != estimatedEndTime) {
+                prefs.edit().putLong(KEY_BELL_SEQUENCE_END_TIME, sequenceEndTime).commit()
+            }
+
+            // Programăm gongul 2 și gongul 3 via AlarmManager (setAlarmClock), imune la Doze și Samsung/Android App Freezer
+            scheduleAlarm(appContext, ACTION_FINAL_BELL_2, REQUEST_CODE_FINAL_BELL_2, bellStartTime + FINAL_BELL_GAP_MS, sequenceId)
+            scheduleAlarm(appContext, ACTION_FINAL_BELL_3, REQUEST_CODE_FINAL_BELL_3, bellStartTime + (2 * FINAL_BELL_GAP_MS), sequenceId)
+
+            if (hasSavedSystemAlarmVolume(prefs)) {
+                scheduleAlarm(appContext, ACTION_RESTORE_VOLUME, REQUEST_CODE_RESTORE_VOLUME, sequenceEndTime, sequenceId)
+            }
+        }
+    }
 
     fun stopAudio(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         synchronized(this) {
+            cancelBellSequenceAlarms(appContext)
+            prefs.edit()
+                .remove(KEY_BELL_SEQUENCE_ID)
+                .remove(KEY_BELL_SEQUENCE_END_TIME)
+                .commit()
             try {
                 activeAudioJob?.cancel()
                 activeAudioJob = null
             } catch (e: Exception) {
                 e.printStackTrace()
             }
-            try {
-                synchronized(activeMediaPlayers) {
-                    for (mp in activeMediaPlayers) {
-                        try {
-                            if (mp.isPlaying) mp.stop()
-                            mp.release()
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                    activeMediaPlayers.clear()
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-            try {
-                activeWakeLock?.let {
-                    if (it.isHeld) {
-                        it.release()
-                    }
-                }
-                activeWakeLock = null
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-            restoreSavedSystemAlarmVolume(context, force = true)
+            releaseAllPlayers()
+            releaseWakeLock()
+            restoreSavedSystemAlarmVolume(appContext, force = true)
         }
     }
 
     fun restoreSavedSystemAlarmVolume(context: Context, force: Boolean = false) {
-        if (!force && isAudioActive()) {
+        if (!force && isAudioActive(context)) {
             // Nu restaurăm volumul telefonului în timp ce gongurile sunt în plină redare (ex: când utilizatorul aprinde ecranul)
             return
         }
@@ -748,155 +1071,60 @@ object MeditationManager {
     }
 
     fun playBellAudio(context: Context, times: Int = 1) {
+        val appContext = context.applicationContext
         val job = CoroutineScope(Dispatchers.Default).launch {
-            playBellAudioSuspending(context, times)
+            if (times > 1 && canUseExactAlarmClock(appContext)) {
+                startFinalBellSequence(appContext)
+            } else {
+                playBellAudioSuspending(appContext, times)
+            }
         }
         activeAudioJob = job
     }
 
-    suspend fun playBellAudioSuspending(context: Context, times: Int = 1) {
+    suspend fun playBellAudioSuspending(
+        context: Context,
+        times: Int = 1,
+        volumePercentOverride: Int? = null
+    ) {
+        val appContext = context.applicationContext
         audioMutex.withLock {
-            val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wakeLock = powerManager.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "JustSitting::BellSuspendingWakeLock"
-            ).apply {
-                setReferenceCounted(false)
-            }
-            activeWakeLock = wakeLock
             val durationMs = if (times > 1) 50_000L else 15_000L
-            try {
-                wakeLock.acquire(durationMs)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+            acquireOrRefreshWakeLock(appContext, durationMs)
 
-            // Citim volumul setat de utilizator (implicit 80%, range 1-100)
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val bellVolumePercent = prefs.getInt(KEY_BELL_VOLUME, 80).coerceIn(1, 100)
-            val desiredFraction = bellVolumePercent / 100f
-
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val maxAlarmVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            val currentAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
-            val currentFraction = currentAlarmVolume.toFloat() / maxAlarmVolume.coerceAtLeast(1)
-
-            // Verificăm dacă volumul curent al alarmei telefonului este suficient pentru a reda procentul dorit
-            // fără a modifica volumul din setările de sistem ale telefonului.
-            var changedSystemVolume = false
-            val fineVolume: Float
-
-            if (currentFraction >= desiredFraction && currentAlarmVolume > 0) {
-                // Volumul alarmei telefonului este deja suficient (ex: 100%, iar gongul e setat la 50%).
-                // NU atingem volumul de sistem al telefonului! Calibrăm doar volumul intern MediaPlayer.
-                fineVolume = (desiredFraction / currentFraction).coerceIn(0.01f, 1.0f)
-            } else {
-                // Volumul alarmei telefonului este mai mic decât volumul dorit pentru gong (sau este pe 0/mute).
-                // Doar în acest caz ridicăm temporar stream-ul de alarmă pentru a garanta audibilitatea gongului.
-                val targetAlarmVolume = (maxAlarmVolume * desiredFraction).roundToInt().coerceIn(1, maxAlarmVolume)
-
-                // Salvăm volumul original DOAR dacă nu a fost deja salvat anterior
-                if (originalSystemAlarmVolume == null) {
-                    val savedFromPrefs = if (prefs.contains(KEY_SAVED_ALARM_VOLUME)) {
-                        prefs.getInt(KEY_SAVED_ALARM_VOLUME, currentAlarmVolume)
-                    } else null
-                    val originalToSave = savedFromPrefs ?: currentAlarmVolume
-                    originalSystemAlarmVolume = originalToSave
-                    prefs.edit().putInt(KEY_SAVED_ALARM_VOLUME, originalToSave).apply()
-                }
-
-                try {
-                    audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetAlarmVolume, 0)
-                    changedSystemVolume = true
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
-                val activeStream = audioManager.getStreamVolume(AudioManager.STREAM_ALARM).coerceAtLeast(1)
-                val activeFraction = activeStream.toFloat() / maxAlarmVolume.coerceAtLeast(1)
-                fineVolume = (desiredFraction / activeFraction).coerceIn(0.01f, 1.0f)
-            }
+            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val (changedSystemVolume, fineVolume) = prepareVolumeAndGetFineVolume(appContext, prefs, volumePercentOverride)
 
             try {
-                val audioAttributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-
                 repeat(times) { index ->
                     if (!coroutineContext.isActive) return@repeat
 
                     val completionSignal = CompletableDeferred<Unit>()
-                    var trackDurationMs = 8000L
-
-                    try {
-                        val mp = MediaPlayer.create(context, R.raw.bell, audioAttributes, 0)
-                        if (mp != null) {
-                            activeMediaPlayers.add(mp)
-                            val dur = mp.duration
-                            if (dur > 0) {
-                                trackDurationMs = dur.toLong()
-                            }
-                            mp.setVolume(fineVolume, fineVolume)
-                            mp.setOnCompletionListener {
-                                it.release()
-                                activeMediaPlayers.remove(it)
-                                completionSignal.complete(Unit)
-                            }
-                            mp.setOnErrorListener { it, _, _ ->
-                                it.release()
-                                activeMediaPlayers.remove(it)
-                                completionSignal.complete(Unit)
-                                true
-                            }
-                            mp.start()
-                        } else {
-                            completionSignal.complete(Unit)
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                        completionSignal.complete(Unit)
-                    }
+                    val trackDurationMs = startSingleBellPlayer(
+                        context = appContext,
+                        fineVolume = fineVolume,
+                        releaseWakeLockOnComplete = false,
+                        completionSignal = completionSignal
+                    )
 
                     if (index < times - 1) {
-                        // Distanță firească și muzicală între gongurile de final (3.5 secunde).
+                        // Distanță egală și muzicală între gongurile de final (FINAL_BELL_GAP_MS).
                         // Gongul anterior continuă să rezoneze armonios în fundal fără să fie tăiat brusc.
-                        delay(3500L)
+                        delay(FINAL_BELL_GAP_MS)
                     } else {
                         // Pentru ultimul gong, așteptăm să își termine întreaga vibrație sonoră înainte de a restaura volumul
-                        withTimeoutOrNull(trackDurationMs + 1500L) {
+                        withTimeoutOrNull(trackDurationMs + VOLUME_RESTORE_BUFFER_MS) {
                             completionSignal.await()
                         }
                     }
                 }
             } finally {
-                // Curățăm orice player rămas activ
-                synchronized(activeMediaPlayers) {
-                    for (mp in activeMediaPlayers) {
-                        try {
-                            if (mp.isPlaying) mp.stop()
-                            mp.release()
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                    activeMediaPlayers.clear()
-                }
-
+                releaseAllPlayers()
                 // Restaurăm volumul original al alarmei dacă a fost modificat temporar
                 if (changedSystemVolume) {
-                    restoreSavedSystemAlarmVolume(context, force = true)
+                    restoreSavedSystemAlarmVolume(appContext, force = true)
                 }
-                try {
-                    if (wakeLock.isHeld) {
-                        wakeLock.release()
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-                if (activeWakeLock == wakeLock) {
-                    activeWakeLock = null
-                }
+                releaseWakeLock()
             }
         }
     }
