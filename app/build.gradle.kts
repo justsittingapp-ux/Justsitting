@@ -15,15 +15,16 @@ android {
         applicationId = "com.lawrence.justsitting"
         minSdk = 24
         targetSdk = 36
-        versionCode = 27
-        versionName = "2.21"
+        versionCode = 28
+        versionName = "2.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
