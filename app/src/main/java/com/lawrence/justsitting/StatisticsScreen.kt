@@ -3,8 +3,6 @@ package com.lawrence.justsitting
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColor
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -21,12 +19,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -68,16 +64,9 @@ fun StatisticsScreen() {
     val prefs = context.getSharedPreferences("meditation_prefs", Context.MODE_PRIVATE)
 
     var refreshTrigger by remember { mutableIntStateOf(0) }
-    var isLoading by remember { mutableStateOf(true) }
-    var sessions by remember { mutableStateOf<List<MeditationSession>>(emptyList()) }
-    var showDeleteDialog by remember { mutableStateOf(false) }
-
-    LaunchedEffect(refreshTrigger) {
-        isLoading = true
-        delay(600)
-
+    val sessions = remember(refreshTrigger) {
         val raw = prefs.getString("all_sessions_list", "") ?: ""
-        val processed = raw.split("|").filter { it.isNotEmpty() }.mapNotNull {
+        raw.split("|").filter { it.isNotEmpty() }.mapNotNull {
             val parts = it.split(",")
             if (parts.size == 2) {
                 val ts = parts[0].toLongOrNull()
@@ -85,10 +74,8 @@ fun StatisticsScreen() {
                 if (ts != null && dur != null) MeditationSession(ts, dur) else null
             } else null
         }.reversed()
-
-        sessions = processed
-        isLoading = false
     }
+    var showDeleteDialog by remember { mutableStateOf(false) }
 
     val createDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         uri?.let { context.contentResolver.openOutputStream(it)?.use { s -> s.write((prefs.getString("all_sessions_list", "") ?: "").toByteArray()) } }
@@ -117,16 +104,12 @@ fun StatisticsScreen() {
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0A))) {
-        if (isLoading) {
-            LoadingAnimation()
-        } else {
-            JourneyContent(
-                sessions = sessions,
-                onCreateBackup = { createDocLauncher.launch("just_sitting_backup.txt") },
-                onRestoreBackup = { openDocLauncher.launch(arrayOf("text/plain")) },
-                onResetRequest = { showDeleteDialog = true }
-            )
-        }
+        JourneyContent(
+            sessions = sessions,
+            onCreateBackup = { createDocLauncher.launch("just_sitting_backup.txt") },
+            onRestoreBackup = { openDocLauncher.launch(arrayOf("text/plain")) },
+            onResetRequest = { showDeleteDialog = true }
+        )
     }
 
     if (showDeleteDialog) {
@@ -327,26 +310,5 @@ fun StatCardCompact(title: String, value: String, accentColor: Color) {
                 Text(value, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
             }
         }
-    }
-}
-
-@Composable
-fun LoadingAnimation() {
-    val infiniteTransition = rememberInfiniteTransition(label = "loading")
-    val color by infiniteTransition.animateColor(
-        initialValue = Color(0xFF00BCD4),
-        targetValue = Color(0xFF673AB7),
-        animationSpec = infiniteRepeatable(animation = tween(2000), repeatMode = RepeatMode.Reverse),
-        label = "color"
-    )
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        CircularProgressIndicator(modifier = Modifier.size(36.dp), color = color, strokeWidth = 2.dp, strokeCap = StrokeCap.Round)
-        Spacer(modifier = Modifier.height(20.dp))
-        Text("Recalling your stillness...", color = Color.Gray, fontSize = 12.sp, letterSpacing = 0.5.sp, fontWeight = FontWeight.Light)
     }
 }

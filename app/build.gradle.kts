@@ -15,8 +15,8 @@ android {
         applicationId = "com.lawrence.justsitting"
         minSdk = 24
         targetSdk = 36
-        versionCode = 29
-        versionName = "2.23"
+        versionCode = 31
+        versionName = "2.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
